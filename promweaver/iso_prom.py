@@ -271,7 +271,7 @@ class IsoPromModel(PromModel):
         self.spect = self.rad_set.compute_wavelength_grid(extra_wavelengths=extra_wavelengths)
         self.Nthreads = Nthreads
         hprd = self.prd and self.vlos is not None
-        if hprd and hprd not in ctx_kwargs:
+        if hprd and "hprd" not in ctx_kwargs:
             ctx_kwargs["hprd"] = hprd
         ctx = lw.Context(
             self.atmos,
@@ -279,58 +279,16 @@ class IsoPromModel(PromModel):
             self.eq_pops,
             Nthreads=Nthreads,
             conserve_charge=self.do_pressure_updates,
+            conserve_pressure=self.pressure if self.do_pressure_updates else None,
             **ctx_kwargs,
         )
         super().__init__(ctx)
 
-    def iterate_se(self, *args, update_model_kwargs: Optional[dict] = None, **kwargs):
+    def iterate_se(self, *args, **kwargs):
         # NOTE(cmo): Remap the pre-1.0 kwargs here so the warning points at the caller.
         kwargs = remap_old_keys(
             kwargs, stacklevel=2, renames=PromModel.iterate_se.__lw_renamed_kwargs__
         )
-        if update_model_kwargs is None:
-            update_model_kwargs = {}
-
         if self.prd and "prd" not in kwargs:
             kwargs["prd"] = self.prd
-
-        update_model = None
-        if self.do_pressure_updates:
-
-            def update_model(self, print_now, **kwargs):
-                # NOTE(cmo): Fix pressure throughout the atmosphere.
-                N = (
-                    lw.DefaultAtomicAbundance.total_abundance * self.atmos.nh_tot
-                    + self.atmos.ne
-                )
-                NError = self.pressure / (lw.KBoltzmann * self.temperature) - N
-                nh_tot_correction = NError / (
-                    lw.DefaultAtomicAbundance.total_abundance
-                    + self.eq_pops["H"][-1] / self.atmos.nh_tot
-                )
-                if print_now:
-                    print(
-                        f"    nh_tot error: {np.max(np.abs(nh_tot_correction / self.atmos.nh_tot)):6.4e}"
-                    )
-                self.atmos.ne[:] += (
-                    nh_tot_correction * self.eq_pops["H"][-1] / self.atmos.nh_tot
-                )
-                prev_nh_tot = np.copy(self.atmos.nh_tot)
-                self.atmos.nh_tot[:] += nh_tot_correction
-                if np.any(self.atmos.nh_tot < 0.0):
-                    raise lw.ConvergenceError("nh_tot driven negative!")
-                nh_tot_ratio = self.atmos.nh_tot / prev_nh_tot
-
-                for atom in self.rad_set.active_atoms:
-                    p = self.eq_pops[atom.element]
-                    p[...] *= nh_tot_ratio[None, :]
-
-                # TODO(cmo): Add condition to not always re-evaluate the line profiles. Maybe on ne change?
-                self.ctx.update_deps(vlos=False, background=False)
-
-        return super().iterate_se(
-            *args,
-            update_model=update_model,
-            update_model_kwargs=update_model_kwargs,
-            **kwargs,
-        )
+        return super().iterate_se(*args, **kwargs)

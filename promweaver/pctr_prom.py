@@ -331,7 +331,7 @@ class PctrPromModel(PromModel):
 
         self.spect = self.rad_set.compute_wavelength_grid(extra_wavelengths=extra_wavelengths)
         hprd = self.prd and self.vlos is not None
-        if hprd and hprd not in ctx_kwargs:
+        if hprd and "hprd" not in ctx_kwargs:
             ctx_kwargs["hprd"] = hprd
         ctx = lw.Context(
             self.atmos,
@@ -339,6 +339,7 @@ class PctrPromModel(PromModel):
             self.eq_pops,
             Nthreads=Nthreads,
             conserve_charge=self.do_pressure_updates,
+            conserve_pressure=self.pressure if self.do_pressure_updates else None,
             **ctx_kwargs,
         )
         super().__init__(ctx)
@@ -356,43 +357,14 @@ class PctrPromModel(PromModel):
 
         update_model = None
         if self.do_pressure_updates:
-
+            # NOTE(cmo): Pressure conservation is now done by Lw, but we still
+            # need to update the stratification.
             def update_model(self, print_now, **kwargs):
-                # NOTE(cmo): Fix pressure throughout the atmosphere.
-                N = (
-                    lw.DefaultAtomicAbundance.total_abundance * self.atmos.nh_tot
-                    + self.atmos.ne
-                )
-                NError = self.pressure / (lw.KBoltzmann * self.temperature) - N
-                nh_tot_correction = NError / (
-                    lw.DefaultAtomicAbundance.total_abundance
-                    + self.eq_pops["H"][-1] / self.atmos.nh_tot
-                )
-                if print_now:
-                    print(
-                        f"    nh_tot error: {np.max(np.abs(nh_tot_correction / self.atmos.nh_tot)):6.4e}"
-                    )
-                self.atmos.ne[:] += (
-                    nh_tot_correction * self.eq_pops["H"][-1] / self.atmos.nh_tot
-                )
-                prev_nh_tot = np.copy(self.atmos.nh_tot)
-                self.atmos.nh_tot[:] += nh_tot_correction
-                if np.any(self.atmos.nh_tot < 0.0):
-                    raise lw.ConvergenceError("nh_tot driven negative!")
-                nh_tot_ratio = self.atmos.nh_tot / prev_nh_tot
-
-                for atom in self.rad_set.active_atoms:
-                    p = self.eq_pops[atom.element]
-                    p[...] *= nh_tot_ratio[None, :]
-
-                # NOTE(cmo): The only iteration difference from the Iso case
                 rho = self.atmos.nh_tot * lw.DefaultAtomicAbundance.mass_per_h * lw.Amu
                 for k in range(1, rho.shape[0]):
                     self.atmos.z[k] = self.atmos.z[k - 1] - 2 * (
                         (self.cmass[k] - self.cmass[k - 1]) / (rho[k] + rho[k - 1])
                     )
-                # to here.
-                self.ctx.update_deps(vlos=False, background=False)
 
         return super().iterate_se(
             *args,

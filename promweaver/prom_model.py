@@ -1,8 +1,8 @@
-import time
 from typing import Callable, Optional, Type, Union
 
 import lightweaver as lw
 from lightweaver.deprecation import accepts_old_kwargs
+from lightweaver.jfnk import JfnkOptions
 import numpy as np
 
 
@@ -65,7 +65,7 @@ class PromModel:
         Nscatter: int = 3,
         max_iter: int = 2000,
         prd: bool = False,
-        J_tol: float = 5e-3,
+        J_tol: Optional[float] = None,
         pops_tol: float = 1e-3,
         rho_tol: Optional[float] = None,
         prd_iter_tol: float = 1e-2,
@@ -76,11 +76,12 @@ class PromModel:
         return_final_convergence: bool = False,
         update_model: Optional[Callable[..., None]] = None,
         update_model_kwargs: Optional[dict] = None,
+        method: str = "mali",
+        jfnk_options: Optional[JfnkOptions] = None,
     ):
         r"""
-        Iterate the context towards statistical equilibrium solution. Slightly
-        modified variant of the core `lw.iterate_ctx_se` to add and handle the
-        `update_model` callback.
+        Iterate the context towards statistical equilibrium solution, with
+        `lw.iterate_ctx_se`.
 
         Parameters
         ----------
@@ -95,7 +96,8 @@ class PromModel:
             (default: False).
         J_tol: float, optional
             The maximum relative change in J from one iteration to the next
-            (default: 5e-3).
+            (default: 5e-3 for the 'mali' method and ignored for the 'jfnk' method
+            unless provided).
         pops_tol: float, optional
             The maximum relative change in an atomic population from one iteration
             to the next (default: 1e-3).
@@ -105,7 +107,8 @@ class PromModel:
             will not be considered in judging convergence (default: None).
         prd_iter_tol: float, optional
             The maximum relative change in rho for a PRD line below which PRD
-            subiterations will cease for this iteration (default: 1e-2).
+            subiterations will cease for this iteration (default: 1e-2). Early
+            stopping ignored by 'jfnk' method.
         max_prd_sub_iter : int, optional
             The maximum number of PRD subiterations to make, whether or not rho has
             reached the tolerance of prd_iter_tol (which isn't necessary every
@@ -125,12 +128,20 @@ class PromModel:
             convergence decision, if True, these will be returned in a list as the
             second return value. (Default: False).
         update_model : callable(PromModel, bool, \*\*kwargs), optional
-            A function to use to update model parameters based on iteration
-            (e.g. scale populations to maintain pressure), receives the model,
-            and whether it should print based on the current iteration progress
-            loop.
+            Called after each full iteration that has not converged (after the
+            population and PRD updates), to update the model, e.g. the height scale
+            of a hydrostatic atmosphere. It receives the model and whether this
+            iteration is being printed in case it wants to log (default: None).
         update_model_kwargs : dict, optional
             Extra kwargs to be passed to `update_model`.
+        method : str, optional
+            The iteration method, 'mali' or 'jfnk' (default: 'mali'). 'jfnk'
+            iterates with MALI until the population change falls below
+            `jfnk_options.switch_change`, then switches to Jacobian-free
+            Newton-Krylov iterations preconditioned by MALI (see
+            `lightweaver.jfnk`).
+        jfnk_options : lightweaver.jfnk.JfnkOptions, optional
+            The options for the 'jfnk' method (default: `JfnkOptions()`).
 
         Returns
         -------
@@ -139,109 +150,29 @@ class PromModel:
         final_iteration_updates : List[IterationUpdate], optional
             The final IterationUpdates computed, if requested by `return_final_convergence`.
         """
-        prev_print = 0.0
-        print_now = True
-        always_print = print_interval == 0.0
-        start_time = time.time()
-        ctx = self.ctx
+        hook = None
+        if update_model is not None:
+            if update_model_kwargs is None:
+                update_model_kwargs = {}
 
-        if update_model_kwargs is None:
-            update_model_kwargs = {}
-
-        if convergence is None:
-            convergence = lw.DefaultConvergenceCriteria
-        conv = convergence(ctx, J_tol, pops_tol, rho_tol)
-
-        for it in range(max_iter):
-            J_update: lw.IterationUpdate = ctx.formal_sol_gamma_matrices()
-            if not quiet and (
-                always_print or ((now := time.time()) >= prev_print + print_interval)
-            ):
-                print_now = True
-                if not always_print:
-                    prev_print = now
-
-            if not quiet and print_now:
-                print(f"-- Iteration {it}:")
-                print(J_update.compact_representation())
-
-            if it < Nscatter:
-                if not quiet and print_now:
-                    print("    (Lambda iterating background)")
-                # NOTE(cmo): reset print state
-                print_now = False
-                continue
-
-            pops_update: lw.IterationUpdate = ctx.stat_equil()
-            if not quiet and print_now:
-                print(pops_update.compact_representation())
-
-            drho_update: Optional[lw.IterationUpdate]
-            if prd:
-                drho_update = ctx.prd_redistribute(max_iter=max_prd_sub_iter, tol=prd_iter_tol)
-                if not quiet and print_now and drho_update is not None:
-                    print(drho_update.compact_representation())
-            else:
-                drho_update = None
-
-            terminate = conv.is_converged(J_update, pops_update, drho_update)
-
-            if it > Nscatter + 1 and terminate:
-                if not quiet:
-                    end_time = time.time()
-                    duration = end_time - start_time
-                    line = "-" * 80
-                    if print_now:
-                        print("Final Iteration shown above.")
-                    else:
-                        print(line)
-                        print(f"Final Iteration: {it}")
-                        print(line)
-                        print(J_update.compact_representation())
-                        print(pops_update.compact_representation())
-                        if prd and drho_update is not None:
-                            print(drho_update.compact_representation())
-                    print(line)
-                    print(
-                        f"Context converged to statistical equilibrium in {it}"
-                        f" iterations after {duration:.2f} s."
-                    )
-                    print(line)
-                if return_final_convergence:
-                    final_convergence = [J_update, pops_update]
-                    if prd and drho_update is not None:
-                        final_convergence.append(drho_update)
-                    return it, final_convergence
-                else:
-                    return it
-
-            if update_model is not None:
+            def hook(ctx: lw.Context, print_now: bool):
                 update_model(self, print_now, **update_model_kwargs)
 
-            # NOTE(cmo): reset print state
-            print_now = False
-        else:
-            if not quiet:
-                line = "-" * 80
-                end_time = time.time()
-                duration = end_time - start_time
-                print(line)
-                print(f"Final Iteration: {it}")
-                print(line)
-                print(J_update.compact_representation())
-                print(pops_update.compact_representation())
-                if prd and drho_update is not None:
-                    print(drho_update.compact_representation())
-                print(line)
-                print(
-                    f"Context FAILED to converge to statistical equilibrium after {it}"
-                    f" iterations (took {duration:.2f} s)."
-                )
-                print(line)
-            if return_final_convergence:
-                final_convergence = [J_update, pops_update]
-                if prd and drho_update is not None:
-                    final_convergence.append(drho_update)
-                return it, final_convergence
-            else:
-                return it
+        return lw.iterate_ctx_se(
+            self.ctx,
+            Nscatter=Nscatter,
+            max_iter=max_iter,
+            prd=prd,
+            J_tol=J_tol,
+            pops_tol=pops_tol,
+            rho_tol=rho_tol,
+            prd_iter_tol=prd_iter_tol,
+            max_prd_sub_iter=max_prd_sub_iter,
+            print_interval=print_interval,
+            quiet=quiet,
+            convergence=convergence,
+            return_final_convergence=return_final_convergence,
+            method=method,
+            jfnk_options=jfnk_options,
+            update_model=hook,
+        )
