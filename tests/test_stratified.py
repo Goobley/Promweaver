@@ -64,7 +64,11 @@ def test_crd_seeding_prd(bc_provider, reference):
     for a in ACTIVE_ATOMS:
         model.eq_pops[a][...] = model_crd.eq_pops[a]
     model.ne[:] = model_crd.ne
+    # Update the totals of every species with nh_tot.
+    ratio = model_crd.nh_tot / model.nh_tot
     model.nh_tot[:] = model_crd.nh_tot
+    for atom in model.ctx.eq_pops.atomic_pops:
+        atom.n_total[...] *= ratio
     iterate(model, max_prd_sub_iter=5)
     check_pops(model)
     np.testing.assert_allclose(gas_pressure(model), model.pressure, rtol=1e-3)

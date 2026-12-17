@@ -115,7 +115,11 @@ def test_iso_detailed_nlte_mg(iso_nlte, bc_provider, reference):
     model.eq_pops["H"][...] = model_h_ca.eq_pops["H"]
     model.eq_pops["Ca"][...] = model_h_ca.eq_pops["Ca"]
     model.atmos.ne[:] = model_h_ca.atmos.ne
+    # Update the totals of every species with nh_tot.
+    ratio = model_h_ca.atmos.nh_tot / model.atmos.nh_tot
     model.atmos.nh_tot[:] = model_h_ca.atmos.nh_tot
+    for atom in model.ctx.eq_pops.atomic_pops:
+        atom.n_total[...] *= ratio
     iterate(model)
     check_pops(model)
     vertical_intensity(model, "detailed_iso_nlte_mg", reference)
